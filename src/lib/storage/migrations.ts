@@ -48,4 +48,35 @@ export const STORAGE_MIGRATIONS: SqlMigration[] = [
       );
     `,
   },
+  {
+    id: "002_audit_hash_chain",
+    sql: `
+      ALTER TABLE fortexa_audit_entries
+        ADD COLUMN IF NOT EXISTS entry_hash TEXT;
+
+      CREATE INDEX IF NOT EXISTS fortexa_audit_entries_entry_hash_idx
+        ON fortexa_audit_entries (entry_hash)
+        WHERE entry_hash IS NOT NULL;
+    `,
+  },
+  {
+    id: "003_submit_idempotency",
+    sql: `
+      CREATE TABLE IF NOT EXISTS fortexa_submit_idempotency (
+        user_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        xdr_hash TEXT NOT NULL,
+        result JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (user_id, idempotency_key)
+      );
+    `,
+  },
+  {
+    id: "004_wallet_expiration",
+    sql: `
+      ALTER TABLE fortexa_wallets
+        ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+    `,
+  },
 ];

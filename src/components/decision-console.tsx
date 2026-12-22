@@ -9,6 +9,7 @@ import {
   ShieldAlert,
   Play,
   Hand,
+  RefreshCcw,
 } from "lucide-react";
 
 import { DecisionBadge } from "@/components/decision-badge";
@@ -17,11 +18,28 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Stepper } from "@/components/ui/stepper";
+import { signFreighterXdr, type FreighterSignErrorCode } from "@/lib/auth/freighter";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
 import { demoScenarios } from "@/lib/scenarios/seed";
 import type { AgentAction } from "@/lib/types/domain";
 import { cn } from "@/lib/utils/cn";
 import { truncateMiddle } from "@/lib/utils/format";
+
+const SIGN_ERROR_HINTS: Record<FreighterSignErrorCode, string> = {
+  missing: "Install Freighter from freighter.app, refresh, then retry signing.",
+  rejected: "Open Freighter and approve the transaction, then retry signing.",
+  passphrase_mismatch: "Switch Freighter to Stellar Testnet, then retry signing.",
+  invalid_key: "Unlock the matching account in Freighter, then retry signing.",
+  unknown: "Retry signing, or prepare the XDR again if the problem persists.",
+};
+
+const SIGN_ERROR_TITLES: Record<FreighterSignErrorCode, string> = {
+  missing: "Freighter not detected",
+  rejected: "Signing was rejected",
+  passphrase_mismatch: "Wrong network in Freighter",
+  invalid_key: "Wrong signing key",
+  unknown: "Signing failed",
+};
 
 type DecisionApiResponse = {
   result: {
@@ -31,6 +49,16 @@ type DecisionApiResponse = {
     requiresManualApproval?: boolean;
     triggeredPolicies: Array<{ code: string; message: string }>;
     riskFindings: Array<{ code: string; detail: string }>;
+  };
+  auditEntry: {
+    id: string;
+    paymentQuote?: {
+      destination: string;
+      amountXLM: string;
+      asset: string;
+      memo: string;
+      network: string;
+    };
   };
   usage: { spentXLM: number; toolCalls: number };
 };
@@ -71,6 +99,7 @@ export function DecisionConsole() {
   const [destination, setDestination] = useState(process.env.NEXT_PUBLIC_STELLAR_DESTINATION ?? "");
   const [executeAmount, setExecuteAmount] = useState("");
   const [decisionData, setDecisionData] = useState<DecisionApiResponse | null>(null);
+  const [authorizedAuditEntryId, setAuthorizedAuditEntryId] = useState<string | null>(null);
   const [lastTxExplorerUrl, setLastTxExplorerUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -84,6 +113,15 @@ export function DecisionConsole() {
   const [generatingAction, setGeneratingAction] = useState(false);
   const [preparingXdr, setPreparingXdr] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [signError, setSignError] = useState<{ code: FreighterSignErrorCode; message: string } | null>(null);
+
+  
+  const [submitErrorDetails, setSubmitErrorDetails] = useState<{
+    explanation?: string;
+    nextStep?: string;
+    resultCode?: string;
+    operationCodes?: string[];
+    } | null>(null);
 
   const selectedScenario = useMemo(
     () => demoScenarios.find((s) => s.id === selectedScenarioId),
@@ -110,6 +148,8 @@ export function DecisionConsole() {
     setUnsignedXdr("");
     setSignedXdrInput("");
     setSourcePublicKey("");
+    setSignError(null);
+    setSubmitErrorDetails(null);
   }
 
   function getExplorerUrl(hash: string) {
@@ -142,10 +182,48 @@ export function DecisionConsole() {
 
     try {
       const requestBody = actionOverride
-        ? { action: actionOverride, approvedByHuman }
+        ? {
+            action: actionOverride,
+            approvedByHuman,
+            ...(destinationPreview
+              ? {
+                  paymentQuoteInput: {
+                    destination: destinationPreview,
+                    memo: (actionOverride ?? activeAction)
+                      ? `fortexa:${(actionOverride ?? activeAction)!.id}`.slice(0, 28)
+                      : undefined,
+                    network: "testnet" as const,
+                  },
+                }
+              : {}),
+          }
         : generatedAction && intentMode === "ai"
-          ? { action: generatedAction, approvedByHuman }
-          : { scenarioId: selectedScenario?.id, approvedByHuman };
+          ? {
+              action: generatedAction,
+              approvedByHuman,
+              ...(destinationPreview
+                ? {
+                    paymentQuoteInput: {
+                      destination: destinationPreview,
+                      memo: `fortexa:${generatedAction.id}`.slice(0, 28),
+                      network: "testnet" as const,
+                    },
+                  }
+                : {}),
+            }
+          : {
+              scenarioId: selectedScenario?.id,
+              approvedByHuman,
+              ...(destinationPreview && activeAction
+                ? {
+                    paymentQuoteInput: {
+                      destination: destinationPreview,
+                      memo: `fortexa:${activeAction.id}`.slice(0, 28),
+                      network: "testnet" as const,
+                    },
+                  }
+                : {}),
+            };
 
       const response = await fetch("/api/decision", {
         method: "POST",
@@ -162,6 +240,7 @@ export function DecisionConsole() {
       }
 
       setDecisionData(payload);
+      setAuthorizedAuditEntryId(payload.auditEntry.id);
       setMessage("Decision recorded in audit trail.");
       pushToast("success", "Evaluation complete.");
       setStep(payload.result.decision === "REQUIRE_APPROVAL" ? 3 : payload.result.decision === "BLOCK" ? 2 : 4);
@@ -216,6 +295,10 @@ export function DecisionConsole() {
       setMessage("Provide a valid destination address.");
       return;
     }
+    if (!authorizedAuditEntryId) {
+      setMessage("Run a policy decision before building payment XDR.");
+      return;
+    }
     if (!/^G[A-Z2-7]{55}$/u.test(normalizedDestination)) {
       setMessage("Destination must be a valid Stellar public key (G...).");
       return;
@@ -249,9 +332,12 @@ export function DecisionConsole() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          auditEntryId: authorizedAuditEntryId,
           destination: normalizedDestination,
           amountXLM: amount.toFixed(7),
+          asset: "native",
           memo: `fortexa:${activeAction.id}`.slice(0, 28),
+          network: "testnet",
         }),
       });
 
@@ -279,29 +365,24 @@ export function DecisionConsole() {
   async function signWithFreighter() {
     if (!ensureOperator() || !unsignedXdr) return;
     setLoading(true);
+    setMessage(null);
+    setSignError(null);
+    setSubmitErrorDetails(null);
     try {
-      const freighter = await import("@stellar/freighter-api");
-      const signedResult = await freighter.signTransaction(unsignedXdr, {
-        networkPassphrase,
-        address: sourcePublicKey || undefined,
-        accountToSign: sourcePublicKey || undefined,
-      } as never);
+      const result = await signFreighterXdr({
+        unsignedXdr,
+        expectedNetworkPassphrase: networkPassphrase,
+        sourcePublicKey: sourcePublicKey || undefined,
+      });
 
-      const signedXdr =
-        typeof signedResult === "string"
-          ? signedResult
-          : (signedResult as { signedTxXdr?: string; signedTransaction?: string }).signedTxXdr ??
-            (signedResult as { signedTxXdr?: string; signedTransaction?: string }).signedTransaction;
-
-      if (!signedXdr) {
-        pushToast("error", "Signing rejected.");
+      if (!result.ok) {
+        setSignError({ code: result.code, message: result.message });
+        pushToast("error", `${SIGN_ERROR_TITLES[result.code]}: ${result.message}`);
         return;
       }
 
-      setSignedXdrInput(signedXdr);
-      await submitSignedXdr(signedXdr);
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Freighter signing failed.");
+      setSignedXdrInput(result.signedXdr);
+      await submitSignedXdr(result.signedXdr);
     } finally {
       setLoading(false);
     }
@@ -318,6 +399,7 @@ export function DecisionConsole() {
     }
 
     setLoading(true);
+    setSubmitErrorDetails(null);
     try {
       const submitResponse = await fetch("/api/stellar/submit-signed", {
         method: "POST",
@@ -329,10 +411,23 @@ export function DecisionConsole() {
         error?: string;
         explorerUrl?: string;
         payment?: { hash: string };
+        explanation?: string;
+        nextStep?: string;
+        resultCode?: string;
+        operationCodes?: string[];
       };
 
       if (!submitResponse.ok || submitPayload.error || !submitPayload.payment) {
         setMessage(submitPayload.error ?? "Submit failed.");
+        if (submitPayload.explanation) {
+          setSubmitErrorDetails({
+            explanation: submitPayload.explanation,
+            nextStep: submitPayload.nextStep,
+            resultCode: submitPayload.resultCode,
+            operationCodes: submitPayload.operationCodes,
+          });
+        }
+        pushToast("error", "Transaction submission failed.");
         return;
       }
 
@@ -350,12 +445,12 @@ export function DecisionConsole() {
   return (
     <div className="mx-auto max-w-3xl space-y-6">
       {/* Toasts */}
-      <div className="fixed right-4 top-20 z-50 space-y-2">
+      <div className="fixed left-4 right-4 top-20 z-50 space-y-2 sm:left-auto sm:right-4 sm:max-w-sm">
         {toasts.map((toast) => (
           <div
             key={toast.id}
             className={cn(
-              "max-w-sm rounded-xl border px-4 py-2.5 text-sm shadow-xl backdrop-blur",
+              "rounded-xl border px-4 py-2.5 text-sm shadow-xl backdrop-blur",
               toast.kind === "success"
                 ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-100"
                 : "border-rose-500/30 bg-rose-500/15 text-rose-100"
@@ -416,8 +511,10 @@ export function DecisionConsole() {
                     )}
                   >
                     <div className="flex items-start justify-between gap-3">
-                      <p className="font-medium">{scenario.title}</p>
-                      <DecisionBadge decision={scenario.expectedDecision} />
+                      <p className="min-w-0 flex-1 font-medium break-words">{scenario.title}</p>
+                      <div className="shrink-0">
+                        <DecisionBadge decision={scenario.expectedDecision} />
+                      </div>
                     </div>
                     <p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{scenario.description}</p>
                   </button>
@@ -547,14 +644,16 @@ export function DecisionConsole() {
                 <p className="text-xs font-medium uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
                   Payment summary
                 </p>
-                <div className="mt-3 flex flex-wrap items-end justify-between gap-3">
-                  <p className="text-3xl font-semibold tracking-tight">
+                <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+                  <p className="text-2xl font-semibold tracking-tight sm:text-3xl">
                     {sendAmount ?? "—"}{" "}
                     <span className="text-lg font-normal text-[hsl(var(--muted-foreground))]">XLM</span>
                   </p>
-                  <span className="rounded-full border border-[hsl(var(--border))] px-2.5 py-0.5 text-[10px] uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
-                    Stellar Testnet
-                  </span>
+                  <div className="flex">
+                    <span className="rounded-full border border-[hsl(var(--border))] px-2.5 py-0.5 text-[10px] uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+                      Stellar Testnet
+                    </span>
+                  </div>
                 </div>
                 <div className="mt-4 space-y-2 text-sm">
                   <p>
@@ -630,24 +729,49 @@ export function DecisionConsole() {
               </Alert>
             ) : null}
 
-            <div className="flex flex-wrap gap-2">
+            {signError ? (
+              <Alert className="border-rose-500/30 bg-rose-500/10" role="alert">
+                <AlertTitle className="flex items-center gap-2 text-rose-200">
+                  <ShieldAlert className="h-4 w-4" />
+                  {SIGN_ERROR_TITLES[signError.code]}
+                </AlertTitle>
+                <AlertDescription className="space-y-2 text-rose-100/90">
+                  <p>{signError.message}</p>
+                  <p className="text-xs text-rose-100/70">{SIGN_ERROR_HINTS[signError.code]}</p>
+                  {unsignedXdr ? (
+                    <p className="text-xs text-rose-100/60">
+                      Prepared XDR is preserved — retry without rebuilding.
+                    </p>
+                  ) : null}
+                </AlertDescription>
+              </Alert>
+            ) : null}
+
+            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
               <Button
                 variant="outline"
                 onClick={prepareStellarPaymentXdr}
                 disabled={writeDisabled || !decisionData || !destinationPreview || !executeAmount}
-                className="gap-2"
+                className="w-full gap-2 sm:w-auto"
               >
                 {preparingXdr ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
                 {preparingXdr ? "Preparing XDR..." : "Prepare XDR"}
               </Button>
-              <Button
-                onClick={() => (signedXdrInput.trim() ? submitSignedXdr() : signWithFreighter())}
-                disabled={writeDisabled || (!signedXdrInput.trim() && !unsignedXdr)}
-                className="gap-2"
-              >
-                {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                Sign & submit
-              </Button>
+              {signError && unsignedXdr ? (
+                <Button onClick={signWithFreighter} disabled={writeDisabled} className="w-full gap-2 sm:w-auto">
+                  {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCcw className="h-4 w-4" />}
+                  Retry sign
+                </Button>
+              ) : (
+                <Button
+                  onClick={() => (signedXdrInput.trim() && signedXdrInput.trim() !== unsignedXdr.trim() ? submitSignedXdr() : signWithFreighter())}
+                  disabled={writeDisabled || (!signedXdrInput.trim() && !unsignedXdr)}
+                  className="w-full gap-2 sm:w-auto"
+                >
+                  {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                  Sign & submit
+                </Button>
+              )}
             </div>
 
             {lastTxExplorerUrl ? (
@@ -669,12 +793,37 @@ export function DecisionConsole() {
       ) : null}
 
       {message ? (
-        <Alert className="border-[hsl(var(--accent)/0.2)] bg-[hsl(var(--accent)/0.05)]">
+        <Alert
+          className={cn(
+            "border-[hsl(var(--accent)/0.2)] bg-[hsl(var(--accent)/0.05)]",
+            submitErrorDetails && "border-rose-500/30 bg-rose-500/10 text-rose-200"
+          )}
+        >
           <AlertTitle className="flex items-center gap-2">
             <ShieldAlert className="h-4 w-4" />
             Status
           </AlertTitle>
-          <AlertDescription>{message}</AlertDescription>
+          <AlertDescription>
+            <div className="space-y-2">
+              <p>{message}</p>
+              {submitErrorDetails ? (
+                <div className="mt-3 space-y-1 rounded-md border border-rose-500/20 bg-rose-500/10 p-3">
+                  {submitErrorDetails.explanation ? (
+                    <p className="text-sm">{submitErrorDetails.explanation}</p>
+                  ) : null}
+                  {submitErrorDetails.nextStep ? (
+                    <p className="text-sm font-medium text-rose-100">{submitErrorDetails.nextStep}</p>
+                  ) : null}
+                  <p className="mt-2 font-mono text-[10px] opacity-70">
+                    Raw codes: tx {submitErrorDetails.resultCode}
+                    {submitErrorDetails.operationCodes?.length
+                      ? `, ops: ${submitErrorDetails.operationCodes.join(", ")}`
+                      : ""}
+                  </p>
+                </div>
+              ) : null}
+            </div>
+          </AlertDescription>
         </Alert>
       ) : null}
     </div>

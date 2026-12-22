@@ -17,7 +17,7 @@ Core intent:
 ## 2) 📌 Scope and Non-Goals (Current)
 
 ### In scope
-- Wallet-address-based login via public-key allowlists (`/api/auth/login`)
+- Wallet challenge-signature login (`/api/auth/challenge` + `/api/auth/login`)
 - Role-based route protection (`operator`, `viewer`)
 - Policy + security-based decisioning
 - Signed XDR submission to Stellar Testnet
@@ -97,7 +97,9 @@ flowchart TB
 - `src/lib/auth/session.ts`: signed cookie session token (`fortexa_session`).
 - `src/lib/auth/require-auth.ts`: role-based auth guard for protected APIs.
 - `src/app/api/decision/route.ts`: evaluates action, applies optional human-approval override, appends audit record.
+- `src/app/api/policy/simulate/route.ts`: read-only pre-save check; compares current vs proposed policy decisions without persisting.
 - `src/lib/decision/engine.ts`: combines policy checks + risk findings into decision outcome.
+- `src/lib/decision/simulate.ts`: pure helper that evaluates demo scenarios + a recent-audit sample against current and proposed policy.
 - `src/lib/policy/engine.ts`: deterministic policy rules (caps, tools, domains, hours, thresholds).
 - `src/lib/security/analyzer.ts`: heuristic risk findings + risk score.
 - `src/app/api/stellar/build-payment/route.ts`: builds unsigned TESTNET payment XDR.
@@ -109,16 +111,16 @@ flowchart TB
 
 ## 5) 🔄 Primary Request Flows
 
-### 5.1 Wallet-Address-Based Login
+### 5.1 Wallet Challenge-Signature Login
 
-1. Client posts wallet `publicKey` to `/api/auth/login`.
-2. Input validation enforces Stellar public key format.
-3. Role resolves via `FORTEXA_OPERATOR_WALLETS` / `FORTEXA_VIEWER_WALLETS`.
-4. Lockout + rate-limit checks apply.
-5. Session token is issued in `fortexa_session` cookie.
-6. Wallet mapping is upserted for that `userId`.
-
-Current implementation note: this login path is allowlist + session-token based; it is not a cryptographic challenge-signature authentication flow.
+1. Client posts wallet `publicKey` to `/api/auth/challenge`.
+2. Server returns `challengeId`, `message`, and `expiresAt` (one-time, short-lived).
+3. Client signs the challenge message with the wallet (SEP-53 via Freighter `signMessage`).
+4. Client posts `publicKey`, `challengeId`, and `signature` to `/api/auth/login`.
+5. Server verifies signature, enforces challenge expiry + one-time use, then resolves role via allowlists.
+6. Lockout + rate-limit checks apply on login verification failures.
+7. Session token is issued in `fortexa_session` cookie.
+8. Wallet mapping is upserted for that `userId`.
 
 Honest note: if both allowlists are empty, current behavior allows any valid wallet as `operator` (developer-friendly, not production-safe).
 
@@ -126,25 +128,35 @@ Honest note: if both allowlists are empty, current behavior allows any valid wal
 sequenceDiagram
   autonumber
   participant U as User/Browser
+  participant CH as /api/auth/challenge
   participant API as /api/auth/login
   participant RL as Rate Limit + Lockout
   participant AUTH as Session Signer
   participant UW as user-wallet-store
 
-  U->>API: POST { publicKey }
+  U->>CH: POST { publicKey }
+  CH-->>U: challengeId + message + expiresAt
+  U->>U: signMessage(challenge) via Freighter
+  U->>API: POST { publicKey, challengeId, signature }
   API->>RL: consumeRateLimit + isLoginLocked
   alt Limited or locked
     RL-->>API: deny
     API-->>U: 429/423 + headers
   else Allowed
-    API->>API: validate Stellar key + resolve role
-    alt Unauthorized wallet
-      API->>RL: register failure
-      API-->>U: 401
-    else Authorized wallet
-      API->>UW: upsertUserWallet(userId, publicKey)
-      API->>AUTH: createSessionToken(userId, role)
-      API-->>U: 200 + fortexa_session cookie
+    API->>API: verify challenge + SEP-53 signature
+    alt Invalid/expired/replayed challenge or bad signature
+      API->>RL: register failure (bad signature)
+      API-->>U: 400/401
+    else Signature verified
+      API->>API: resolve role via allowlists
+      alt Unauthorized wallet
+        API->>RL: register failure
+        API-->>U: 401
+      else Authorized wallet
+        API->>UW: upsertUserWallet(userId, publicKey)
+        API->>AUTH: createSessionToken(userId, role)
+        API-->>U: 200 + fortexa_session cookie
+      end
     end
   end
 ```
@@ -158,6 +170,18 @@ sequenceDiagram
 5. Optional `approvedByHuman` can elevate `REQUIRE_APPROVAL` to `APPROVE`.
 6. Usage is consumed only for `APPROVE`/`WARN`.
 7. Audit entry is persisted.
+
+### 5.2a Policy Simulation (Pre-Save Safety Check)
+
+Operators can dry-run an unsaved policy draft before committing it, so the impact of a change is visible up front.
+
+1. Operator edits the policy in the UI and clicks **Run simulation** (optionally including a recent-audit sample).
+2. The draft is posted to `/api/policy/simulate` and schema-validated.
+3. The route loads read-only snapshots of the current policy (`policy-store`) and usage (`audit-store`); it builds cases from the seeded demo scenarios and, optionally, the newest few audit actions for that operator.
+4. `simulatePolicyChange` evaluates each action against **both** the current and proposed policy and reports `current → proposed` decisions plus a changed-count summary.
+5. Nothing is written: the policy is not saved and usage is not consumed. Saving still happens only via `/api/policy`.
+
+The audit sample is intentionally small and deterministic (newest-first, capped) to keep simulations cheap and reviewable.
 
 ### 5.3 Signed Payment Submission
 
@@ -237,6 +261,7 @@ erDiagram
     text user_id
     timestamptz timestamp
     jsonb payload
+    text entry_hash
   }
 
   FORTEXA_USER_WALLETS {
@@ -248,7 +273,31 @@ erDiagram
   }
 ```
 
-### 6.2 DB-first fallback behavior
+### 6.2 Audit Hash Chain
+
+Each audit entry appended via `appendAuditEntry` is enriched with two fields before persistence:
+
+- **`previousHash`** — the `entryHash` of the most recent already-stored entry for the same user, or the 64-zero genesis sentinel (`0000…0000`) if no prior hashed entry exists.
+- **`entryHash`** — a SHA-256 hex digest computed over a canonicalized JSON object that includes `id`, `timestamp`, `action`, `decision`, `explanation`, `triggeredPolicies`, `riskFindings`, `stellarTxHash`, and `previousHash`. All object keys are sorted before hashing to guarantee DB-stored and file-stored entries produce identical digests.
+
+The `entry_hash` column on `FORTEXA_AUDIT_ENTRIES` (migration `002_audit_hash_chain`) holds this value for fast lookup of the previous hash during inserts.
+
+**Verification** — `verifyHashChain(entries)` (`src/lib/audit/hash-chain.ts`):
+
+1. Sorts entries chronologically by `timestamp`.
+2. Skips entries without `entryHash`/`previousHash` (legacy, pre-chain entries).
+3. For each hashed entry, checks that `previousHash` equals the preceding hashed entry's `entryHash` (or `GENESIS_HASH` for the first).
+4. Recomputes `entryHash` from current field values and compares to the stored value.
+5. Returns `{ valid: false, reason, entryId }` on the first violation found.
+
+This detects:
+- **Modified entries** — any field change invalidates `entryHash`.
+- **Deleted entries** — the next entry's `previousHash` no longer matches.
+- **Reordered entries** — the chain order breaks even if timestamps are adjusted.
+
+Limitations: the chain is append-only tamper evidence, not a cryptographically signed ledger. An adversary with full write access to the store can rewrite the entire chain. The design goal is detection of unintended or casual tampering, not adversarial forgery.
+
+### 6.3 DB-first fallback behavior
 
 - If `DATABASE_URL` is set and DB is reachable: uses Postgres tables.
 - On DB unavailability or operation failure: falls back to local JSON files.
@@ -258,7 +307,7 @@ erDiagram
 
 This fallback is intentional for local resilience, but introduces consistency tradeoffs in multi-instance deployments.
 
-### 6.3 Migrations
+### 6.4 Migrations
 
 - Migration definitions: `src/lib/storage/migrations.ts`
 - Runtime bootstrap: `src/lib/storage/db.ts`

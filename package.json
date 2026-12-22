@@ -11,7 +11,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "demo:scenarios": "tsx scripts/demo-scenarios.ts",
-    "db:migrate": "tsx scripts/run-db-migrations.ts"
+    "db:migrate": "tsx scripts/run-db-migrations.ts",
+    "demo:reset": "tsx scripts/reset-local-demo-state.ts"
   },
   "keywords": [
     "web3",
@@ -28,6 +29,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "date-fns": "^4.1.0",
+    "ioredis": "^5.11.0",
     "lucide-react": "^1.7.0",
     "next": "^16.2.2",
     "ogl": "^1.0.11",
@@ -51,6 +53,6 @@
     "tailwindcss": "^4.2.2",
     "tsx": "^4.21.0",
     "typescript": "^6.0.2",
-    "vitest": "^4.1.3"
+    "vitest": "^4.1.9"
   }
 }
